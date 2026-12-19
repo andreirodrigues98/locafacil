@@ -1,0 +1,473 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedOwner(uid) { return request.auth != null && request.auth.uid == uid; }
+    function owner(uid) { return signedOwner(uid) && get(/databases/$(database)/documents/locadores/$(uid)).data.ativo == true; }
+    function text(value, max) { return value is string && value.size() <= max; }
+    function requiredText(value, max) { return text(value, max) && value.size() > 0; }
+    function cents(value) { return value is int && value >= 0 && value <= 1000000000; }
+    function propertyPath(uid,id) { return /databases/$(database)/documents/locadores/$(uid)/imoveis/$(id); }
+    function tenantPath(uid,id) { return /databases/$(database)/documents/locadores/$(uid)/inquilinos/$(id); }
+    function leasePath(uid,id) { return /databases/$(database)/documents/locadores/$(uid)/locacoes/$(id); }
+    function contractPath(uid,id) { return /databases/$(database)/documents/locadores/$(uid)/contratos/$(id); }
+    function historyPath(uid,id,eid) { return /databases/$(database)/documents/locadores/$(uid)/contratos/$(id)/historico/$(eid); }
+    function propertyValid(d) {
+      return d.keys().hasAll(['name','address','complement','city','uf','cep','rentCents','status','notes','activeLeaseId','createdAt','updatedAt'])
+        && d.keys().hasOnly(['name','address','number','district','complement','city','uf','cep','rentCents','status','notes','activeLeaseId','createdAt','updatedAt'])
+        && (!('number' in d) || (d.number is string && d.number.matches('^[0-9]{0,10}$')))
+        && (!('district' in d) || text(d.district,100))
+        && requiredText(d.name,100) && requiredText(d.address,300)
+        && text(d.complement,100) && text(d.city,100) && text(d.uf,2)
+        && d.cep is string && d.cep.matches('^([0-9]{8})?$')
+        && cents(d.rentCents) && d.status in ['disponivel','manutencao']
+        && text(d.notes,2000)
+        && (d.activeLeaseId == null || (requiredText(d.activeLeaseId,100) && d.status == 'disponivel'))
+        && d.createdAt is timestamp && d.updatedAt == request.time;
+    }
+    function tenantValid(d) {
+      return d.keys().hasAll(['name','cpf','phone','altPhone','notes','createdAt','updatedAt'])
+        && d.keys().hasOnly(['name','cpf','phone','altPhone','notes','createdAt','updatedAt'])
+        && requiredText(d.name,100)
+        && d.cpf is string && d.cpf.matches('^([0-9]{11})?$')
+        && d.phone is string && d.phone.matches('^([0-9]{10,11})?$')
+        && d.altPhone is string && d.altPhone.matches('^([0-9]{10,11})?$')
+        && text(d.notes,2000) && d.createdAt is timestamp && d.updatedAt == request.time;
+    }
+    function leaseValid(d) {
+      return d.keys().hasAll(['propertyId','tenantId','propertyName','tenantName','startDate','rentCents','dueDay','notes','status','endDate','endReason','createdAt','updatedAt'])
+        && d.keys().hasOnly(['propertyId','tenantId','propertyName','tenantName','startDate','rentCents','dueDay','notes','status','endDate','endReason','createdAt','updatedAt'])
+        && requiredText(d.propertyId,100) && requiredText(d.tenantId,100)
+        && requiredText(d.propertyName,100) && requiredText(d.tenantName,100)
+        && civilDate(d.startDate) && cents(d.rentCents) && d.rentCents > 0
+        && d.dueDay is int && d.dueDay >= 1 && d.dueDay <= 31
+        && text(d.notes,2000) && text(d.endReason,1000)
+        && ((d.status == 'ativa' && d.endDate == null && d.endReason == '') ||
+            (d.status == 'encerrada' && civilDate(d.endDate) && d.endDate >= d.startDate))
+        && d.createdAt is timestamp && d.updatedAt == request.time;
+    }
+    function linked(uid,pid,newId) {
+      let l = getAfter(leasePath(uid,newId)).data;
+      return !exists(leasePath(uid,newId)) && l.propertyId == pid && l.status == 'ativa';
+    }
+    function unlinked(uid,pid,oldId) {
+      let old = get(leasePath(uid,oldId)).data;
+      let next = getAfter(leasePath(uid,oldId)).data;
+      return old.status == 'ativa' && old.propertyId == pid && next.status == 'encerrada' && next.propertyId == pid;
+    }
+    function validPropertyChange(uid,pid,old,d) {
+      return (d.activeLeaseId == old.activeLeaseId)
+        || (d.diff(old).affectedKeys().hasOnly(['activeLeaseId','updatedAt'])
+          && ((old.activeLeaseId == null && d.activeLeaseId != null && old.status == 'disponivel' && linked(uid,pid,d.activeLeaseId))
+            || (old.activeLeaseId != null && d.activeLeaseId == null && unlinked(uid,pid,old.activeLeaseId))));
+    }
+    function validLeaseCreate(uid,lid,d) {
+      let p = get(propertyPath(uid,d.propertyId)).data;
+      let t = getAfter(tenantPath(uid,d.tenantId)).data;
+      return p.activeLeaseId == null && p.status == 'disponivel'
+        && getAfter(propertyPath(uid,d.propertyId)).data.activeLeaseId == lid
+        && d.propertyName == p.name && d.tenantName == t.name
+        && getAfter(contractPath(uid,lid)).data.leaseId == lid;
+    }
+    function validLeaseUpdate(uid,lid,old,d) {
+      return old.status == 'ativa'
+        && get(propertyPath(uid,old.propertyId)).data.activeLeaseId == lid
+        && ((d.status == 'ativa'
+            && ((!exists(contractPath(uid,lid)) && d.diff(old).affectedKeys().hasOnly(['startDate','rentCents','dueDay','notes','updatedAt']))
+              || (exists(contractPath(uid,lid)) && d.diff(old).affectedKeys().hasOnly(['notes','updatedAt','rentCents','dueDay'])
+                  && getAfter(contractPath(uid,lid)).data.rentCents == d.rentCents
+                  && getAfter(contractPath(uid,lid)).data.dueDay == d.dueDay))
+            && getAfter(propertyPath(uid,old.propertyId)).data.activeLeaseId == lid)
+          || (d.status == 'encerrada'
+            && d.diff(old).affectedKeys().hasOnly(['status','endDate','endReason','updatedAt'])
+            && getAfter(propertyPath(uid,old.propertyId)).data.activeLeaseId == null));
+    }
+    function responsible(v) { return v in ['locatario','locador','nao_se_aplica']; }
+    function extraValid(x) {
+      return x is map && x.keys().hasAll(['name','kind','payer','cents']) && x.keys().hasOnly(['name','kind','payer','cents'])
+        && requiredText(x.name,100) && x.payer in ['locatario','locador'] && cents(x.cents)
+        && ((x.kind == 'manual' && x.cents == 0) || (x.kind == 'recorrente' && x.cents > 0));
+    }
+    function extrasValid(l) {
+      return l is list && l.size() <= 6
+        && (l.size() < 1 || extraValid(l[0])) && (l.size() < 2 || extraValid(l[1]))
+        && (l.size() < 3 || extraValid(l[2])) && (l.size() < 4 || extraValid(l[3]))
+        && (l.size() < 5 || extraValid(l[4])) && (l.size() < 6 || extraValid(l[5]));
+    }
+    // The browser validates calendar dates. These checks deliberately avoid repeated
+    // date conversion and arithmetic in the multi-document contract transaction.
+    function civilDate(v) {
+      return v is string && v.matches('^(19[0-9]{2}|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
+    }
+    function contractValid(d,lid) {
+      let keys = ['leaseId','signedDate','termStart','durationMonths','endDate','initialRentCents','rentCents','dueDay','adjustmentKind','adjustmentTerms','nextAdjustmentDate','depositCents','depositStatus','depositNotes','water','energy','iptu','internet','internetCents','otherExpenses','lateType','lateDailyCents','latePercentBp','lateFineCents','lateToleranceDays','lateNotes','eventType','eventDate','eventNote','version','eventId','createdAt','updatedAt'];
+      return d.keys().hasAll(keys) && d.keys().hasOnly(keys) && d.leaseId == lid
+        && civilDate(d.signedDate) && civilDate(d.termStart) && civilDate(d.endDate)
+        && d.durationMonths is int && d.durationMonths >= 1 && d.durationMonths <= 600 && d.endDate > d.termStart
+        && cents(d.initialRentCents) && d.initialRentCents > 0 && cents(d.rentCents) && d.rentCents > 0
+        && d.dueDay is int && d.dueDay >= 1 && d.dueDay <= 31
+        && d.adjustmentKind in ['nenhum','ipca','igpm','percentual','outro']
+        && text(d.adjustmentTerms,1000) && (d.nextAdjustmentDate == '' || civilDate(d.nextAdjustmentDate))
+        && cents(d.depositCents) && d.depositStatus in ['nao_se_aplica','pendente','recebida','devolvida'] && text(d.depositNotes,1000)
+        && (d.depositStatus == 'nao_se_aplica' ? d.depositCents == 0 : d.depositCents > 0)
+        && responsible(d.water) && responsible(d.energy) && responsible(d.iptu)
+        && d.internet in ['compartilhada','individual','nao_utiliza'] && cents(d.internetCents)
+        && (d.internet == 'compartilhada' ? d.internetCents > 0 : d.internetCents == 0) && extrasValid(d.otherExpenses)
+        && d.lateType in ['padrao','sem','fixo','percentual','percentual_mensal'] && cents(d.lateDailyCents) && cents(d.lateFineCents)
+        && d.latePercentBp is int && d.latePercentBp >= 0 && d.latePercentBp <= 10000
+        && d.lateToleranceDays is int && d.lateToleranceDays >= 0 && d.lateToleranceDays <= 365
+        && (d.lateType == 'fixo' || d.lateDailyCents == 0) && (d.lateType in ['percentual','percentual_mensal'] || d.latePercentBp == 0)
+        && (d.lateType in ['fixo','percentual','percentual_mensal'] || (d.lateFineCents == 0 && d.lateToleranceDays == 0))
+        && text(d.lateNotes,1000) && d.eventType in ['cadastro','edicao','renovacao','reajuste','aditivo'] && civilDate(d.eventDate)
+        && text(d.eventNote,1000) && (d.eventType != 'aditivo' || d.eventNote.size() > 0)
+        && d.version is int && d.version >= 1 && d.version <= 100000 && requiredText(d.eventId,100)
+        && d.createdAt is timestamp && d.updatedAt == request.time;
+    }
+    function contractTermsMatch(l,d) {
+      return l.status == 'ativa' && d.termStart >= l.startDate
+        && d.rentCents == l.rentCents && d.dueDay == l.dueDay;
+    }
+    function contractLinked(uid,lid,d) {
+      let h = getAfter(historyPath(uid,lid,d.eventId)).data;
+      return ((exists(leasePath(uid,lid)) && contractTermsMatch(get(leasePath(uid,lid)).data,d))
+          || contractTermsMatch(getAfter(leasePath(uid,lid)).data,d))
+        && !exists(historyPath(uid,lid,d.eventId)) && h.eventId == d.eventId && h.version == d.version;
+    }
+    function contractInitialRent(uid,lid,d) {
+      return (exists(leasePath(uid,lid)) && d.initialRentCents == get(leasePath(uid,lid)).data.rentCents)
+        || d.initialRentCents == getAfter(leasePath(uid,lid)).data.rentCents;
+    }
+    function contractHistoryLinked(uid,lid,eid,d) {
+      let c = getAfter(contractPath(uid,lid)).data;
+      return d.eventId == eid && c.eventId == eid && d.version == c.version
+        && d.diff(c).affectedKeys().hasOnly(['createdAt','updatedAt'])
+        && d.createdAt == c.createdAt && d.updatedAt == request.time;
+    }
+    function contractChange(old,d) {
+      return d.version == old.version + 1 && d.createdAt == old.createdAt && d.initialRentCents == old.initialRentCents
+        && d.eventId != old.eventId && d.eventType != 'cadastro'
+        && ((d.eventType == 'reajuste' && d.rentCents != old.rentCents
+           && d.diff(old).affectedKeys().hasOnly(['rentCents','nextAdjustmentDate','eventType','eventDate','eventNote','version','eventId','updatedAt']))
+          || (d.eventType == 'aditivo' && d.diff(old).affectedKeys().hasOnly(['eventType','eventDate','eventNote','version','eventId','updatedAt']))
+          || (d.eventType in ['edicao','renovacao'] && d.rentCents == old.rentCents
+              && (d.eventType != 'renovacao' || d.termStart >= old.endDate)));
+    }
+    function chargePath(uid,cid) { return /databases/$(database)/documents/locadores/$(uid)/cobrancas/$(cid); }
+    function editPath(uid,cid,eid) { return /databases/$(database)/documents/locadores/$(uid)/cobrancas/$(cid)/alteracoes/$(eid); }
+    function paymentPath(uid,cid,pid) { return /databases/$(database)/documents/locadores/$(uid)/cobrancas/$(cid)/pagamentos/$(pid); }
+    function month(v) { return v is string && v.matches('^[0-9]{4}-(0[1-9]|1[0-2])$') && v[0:4] >= '1900'; }
+    function chargeTotal(d) { return d.baseCents + d.extraCents - d.discountCents; }
+    function chargeValid(d) {
+      let keys = ['leaseId','competencia','key','label','flow','source','fixed','snapshotEventId','baseCents','discountCents','extraCents','paidCents','dueDate','notes','lastPaymentId','lastEditId','createdAt','updatedAt'];
+      return d.keys().hasAll(keys) && d.keys().hasOnly(['leaseId','competencia','key','label','flow','source','fixed','snapshotEventId','baseCents','discountCents','extraCents','paidCents','dueDate','notes','lastPaymentId','lastEditId','createdAt','updatedAt','lateState'])
+        && validLateState(d.get('lateState',null)) && requiredText(d.leaseId,100) && month(d.competencia)
+        && requiredText(d.key,30) && requiredText(d.label,100)
+        && d.flow in ['receber','direto','pagar'] && d.source in ['contrato','manual'] && d.fixed is bool
+        && ((d.source == 'manual' && d.key == 'manual' && d.snapshotEventId == null && d.fixed == false)
+             || (d.source == 'contrato' && requiredText(d.snapshotEventId,100)))
+        && cents(d.discountCents) && cents(d.extraCents) && cents(d.paidCents)
+        && ((d.baseCents == null && d.fixed == false && d.paidCents == 0 && d.discountCents == 0 && d.extraCents == 0)
+            || (cents(d.baseCents) && chargeTotal(d) >= d.paidCents && chargeTotal(d) <= 1000000000))
+        && civilDate(d.dueDate) && text(d.notes,1000)
+        && (d.lastPaymentId == null || requiredText(d.lastPaymentId,100))
+        && (d.lastEditId == null || requiredText(d.lastEditId,100))
+        && d.createdAt is timestamp && d.updatedAt == request.time;
+    }
+    function chargeInLease(uid,d) {
+      let l = get(leasePath(uid,d.leaseId)).data;
+      return l.startDate[0:7] <= d.competencia && (l.endDate == null || l.endDate[0:7] >= d.competencia);
+    }
+    function expectedExtra(c,d,i) {
+      return i < c.otherExpenses.size()
+        && d.key == 'extra' + string(i)
+        && d.label == c.otherExpenses[i].name
+        && d.flow == (c.otherExpenses[i].payer == 'locador' ? 'pagar' : 'receber')
+        && (c.otherExpenses[i].kind == 'recorrente' ? d.fixed && d.baseCents == c.otherExpenses[i].cents : !d.fixed && d.baseCents == null);
+    }
+    function expectedUtility(d,c,key,label) {
+      return d.key == key && d.label == label && c[key] in ['locador','locatario']
+        && d.flow == (c[key] == 'locador' ? 'pagar' : 'direto') && !d.fixed && d.baseCents == null;
+    }
+    function expectedContractCharge(uid,cid,d) {
+      let c = get(historyPath(uid,d.leaseId,d.snapshotEventId)).data;
+      return cid == d.leaseId + '_' + d.competencia + '_' + d.key
+        && c.leaseId == d.leaseId
+        && d.discountCents == 0 && d.extraCents == 0 && d.notes == ''
+        && ((d.key == 'aluguel' && d.label == 'Aluguel' && d.flow == 'receber' && d.fixed && d.baseCents == c.rentCents)
+          || (d.key == 'internet' && d.label == 'Internet'
+              && ((c.internet == 'compartilhada' && d.flow == 'receber' && d.fixed && d.baseCents == c.internetCents)
+                 || (c.internet == 'individual' && d.flow == 'direto' && !d.fixed && d.baseCents == null)))
+          || expectedUtility(d,c,'water','Água') || expectedUtility(d,c,'energy','Energia') || expectedUtility(d,c,'iptu','IPTU')
+          || expectedExtra(c,d,0) || expectedExtra(c,d,1) || expectedExtra(c,d,2)
+          || expectedExtra(c,d,3) || expectedExtra(c,d,4) || expectedExtra(c,d,5));
+    }
+    function policyValid(p) {
+      return p is map && p.keys().hasAll(['type','dailyCents','percentBp','fineCents','toleranceDays'])
+        && p.keys().hasOnly(['type','dailyCents','percentBp','fineCents','toleranceDays'])
+        && p.type in ['sem','fixo','percentual','percentual_mensal'] && cents(p.dailyCents) && cents(p.fineCents)
+        && p.percentBp is int && p.percentBp >= 0 && p.percentBp <= 10000
+        && p.toleranceDays is int && p.toleranceDays >= 0 && p.toleranceDays <= 365
+        && (p.type == 'fixo' || p.dailyCents == 0) && (p.type in ['percentual','percentual_mensal'] || p.percentBp == 0)
+        && (p.type != 'sem' || (p.fineCents == 0 && p.toleranceDays == 0));
+    }
+    function validLateState(s) {
+      return s == null || (s is map
+        && s.keys().hasAll(['policy','throughDate','lastActivePaymentId','fineAssessed','paidFeeCents','waivedFeeCents'])
+        && s.keys().hasOnly(['policy','throughDate','lastActivePaymentId','fineAssessed','paidFeeCents','waivedFeeCents'])
+        && policyValid(s.policy) && civilDate(s.throughDate) && requiredText(s.lastActivePaymentId,100)
+        && s.fineAssessed is bool && cents(s.paidFeeCents) && cents(s.waivedFeeCents));
+    }
+    function filePath(uid,fid) { return /databases/$(database)/documents/locadores/$(uid)/arquivos/$(fid); }
+    function partPath(uid,fid,i) { return /databases/$(database)/documents/locadores/$(uid)/arquivos/$(fid)/partes/$(i); }
+    function readyReceipt(uid,fid,tenantId) {
+      let f = get(filePath(uid,fid)).data;
+      return f.kind == 'comprovante' && f.state == 'ready' && f.tenantId == tenantId;
+    }
+    // Receipts remain private, immutable originals. Legacy attachmentId is preserved.
+    function validReceiptList(d) {
+      let a = d.get('extraReceiptIds',[]);
+      return a is list && a.size() <= 3 && a.toSet().size() == a.size()
+        && (a.size() == 0 || (d.attachmentId != null && !(d.attachmentId in a)))
+        && (a.size() < 1 || requiredText(a[0],100))
+        && (a.size() < 2 || requiredText(a[1],100))
+        && (a.size() < 3 || requiredText(a[2],100));
+    }
+    function receiptFilesReady(uid,cid,d) {
+      let a = d.get('extraReceiptIds',[]);
+      let lease = get(leasePath(uid,get(chargePath(uid,cid)).data.leaseId)).data;
+      return (d.attachmentId == null || readyReceipt(uid,d.attachmentId,lease.tenantId))
+        && (a.size() < 1 || readyReceipt(uid,a[0],lease.tenantId))
+        && (a.size() < 2 || readyReceipt(uid,a[1],lease.tenantId))
+        && (a.size() < 3 || readyReceipt(uid,a[2],lease.tenantId));
+    }
+    function appendReceipt(uid,cid,old,next) {
+      let a = old.get('extraReceiptIds',[]);
+      let b = next.get('extraReceiptIds',[]);
+      let lease = get(leasePath(uid,get(chargePath(uid,cid)).data.leaseId)).data;
+      return old.reversedBy == null && (
+        (old.get('attachmentId',null) == null && next.diff(old).affectedKeys().hasOnly(['attachmentId'])
+          && requiredText(next.attachmentId,100) && readyReceipt(uid,next.attachmentId,lease.tenantId))
+        || (old.get('attachmentId',null) != null && next.diff(old).affectedKeys().hasOnly(['extraReceiptIds'])
+          && validReceiptList(next) && b.size() == a.size() + 1
+          && b == a.concat([b[b.size()-1]]) && readyReceipt(uid,b[b.size()-1],lease.tenantId)));
+    }
+    // Unlink exactly one existing original from an active payment, without changing
+    // its balance, the actual file, or another payment's receipt links.
+    function detachReceipt(old,next) {
+      let a = old.attachmentId == null ? [] : [old.attachmentId].concat(old.get('extraReceiptIds',[]));
+      let b = next.attachmentId == null ? [] : [next.attachmentId].concat(next.get('extraReceiptIds',[]));
+      return old.reversedBy == null
+        && next.diff(old).affectedKeys().hasOnly(['attachmentId','extraReceiptIds'])
+        && next.keys().hasAll(['attachmentId','extraReceiptIds'])
+        && validReceiptList(next)
+        && (next.attachmentId == null || requiredText(next.attachmentId,100))
+        && a.size() == b.size() + 1 && a.hasAll(b);
+    }
+    // Payment is validated once, with the balance change enforced by the linked charge.
+    function paymentValid(d) {
+      let keys = ['kind','amountCents','principalCents','feeCents','calculatedFeeCents','waivedFeeCents','lateDays','chargedDays','lateMode','lateBefore','lateAfter','attachmentId','date','method','note','originalId','reversedBy','createdAt'];
+      return d.keys().hasAll(keys) && d.keys().hasOnly(keys.concat(['extraReceiptIds']))
+        && validReceiptList(d) && cents(d.amountCents) && d.principalCents is int && d.principalCents > 0
+        && cents(d.feeCents) && d.amountCents == d.principalCents + d.feeCents
+        && cents(d.calculatedFeeCents) && d.waivedFeeCents is int && d.waivedFeeCents >= 0
+        && d.calculatedFeeCents == d.feeCents + d.waivedFeeCents
+        && d.lateDays is int && d.lateDays >= 0 && d.chargedDays is int && d.chargedDays >= 0 && d.chargedDays <= d.lateDays
+        && d.lateMode in ['integral','sem','negociado']
+        && (d.lateMode != 'integral' || d.waivedFeeCents == 0) && (d.lateMode != 'sem' || d.feeCents == 0)
+        && civilDate(d.date) && d.method in ['pix','dinheiro','transferencia','boleto','cartao','outro']
+        && text(d.note,1000) && d.createdAt == request.time && d.reversedBy == null
+        && ((d.kind == 'pagamento' && (d.originalId == null || requiredText(d.originalId,100)) && d.lateAfter != null && validLateState(d.lateAfter)
+              && (d.attachmentId == null || requiredText(d.attachmentId,100)))
+          || (d.kind == 'estorno' && requiredText(d.originalId,100) && requiredText(d.note,1000) && d.attachmentId == null && d.get('extraReceiptIds',[]).size() == 0));
+    }
+    function lateChange(prior,old,d,p) {
+      return p.lateBefore == prior && p.lateAfter == d.get('lateState',null)
+        && ((p.kind == 'pagamento' && p.lateAfter != null
+          && p.lateAfter.lastActivePaymentId == d.lastPaymentId && p.lateAfter.throughDate == p.date
+          && p.lateAfter.paidFeeCents == (prior == null ? 0 : prior.paidFeeCents) + p.feeCents
+          && p.lateAfter.waivedFeeCents == (prior == null ? 0 : prior.waivedFeeCents) + p.waivedFeeCents
+          && (prior == null || (p.date >= prior.throughDate && p.lateAfter.policy == prior.policy
+               && (!prior.fineAssessed || p.lateAfter.fineAssessed)))
+          && (old.key == 'aluguel' && old.flow == 'receber' || (p.calculatedFeeCents == 0 && p.lateAfter.policy.type == 'sem')))
+          || (p.kind == 'estorno' && (prior == null || prior.lastActivePaymentId == p.originalId)));
+    }
+    function paymentDelta(old,d,p) {
+      return lateChange(old.get('lateState',null),old,d,p)
+        && ((p.kind == 'pagamento' && p.originalId == null && d.paidCents == old.paidCents + p.principalCents)
+          || (p.kind == 'estorno' && d.paidCents == old.paidCents - p.principalCents));
+    }
+    function correctionDelta(uid,cid,old,d,p) {
+      let orig = get(paymentPath(uid,cid,p.originalId)).data;
+      let next = getAfter(paymentPath(uid,cid,p.originalId)).data;
+      return orig.kind == 'pagamento' && orig.reversedBy == null
+        && old.get('lateState',null) != null && old.lateState.lastActivePaymentId == p.originalId
+        && orig.lateAfter == old.lateState && next.reversedBy == d.lastPaymentId
+        && p.lateAfter.policy == orig.lateAfter.policy
+        && d.paidCents == old.paidCents - orig.principalCents + p.principalCents
+        && lateChange(orig.lateBefore,old,d,p);
+    }
+    function chargePayment(uid,cid,old,d) {
+      let p = getAfter(paymentPath(uid,cid,d.lastPaymentId)).data;
+      return d.diff(old).affectedKeys().hasOnly(['paidCents','lateState','lastPaymentId','updatedAt'])
+        && d.updatedAt == request.time && d.lastPaymentId != old.lastPaymentId
+        && old.baseCents is int && cents(d.paidCents) && d.paidCents <= chargeTotal(old)
+        && p.createdAt == request.time && (p.kind == 'pagamento' && p.originalId != null ? correctionDelta(uid,cid,old,d,p) : paymentDelta(old,d,p));
+    }
+    function chargeEdit(uid,cid,old,d) {
+      let e = getAfter(editPath(uid,cid,d.lastEditId)).data;
+      return d.lastEditId != null && d.lastEditId != old.lastEditId && !exists(editPath(uid,cid,d.lastEditId))
+        && e.before == old && e.after == d
+        && d.diff(old).affectedKeys().hasOnly(['label','flow','dueDate','baseCents','discountCents','extraCents','notes','lastEditId','updatedAt'])
+        && (old.source != 'contrato' || d.label == old.label)
+        && (!old.fixed || (d.baseCents is int && d.flow == old.flow))
+        && (old.paidCents == 0 || d.flow == old.flow);
+    }
+    function paymentLinked(uid,cid,pid) {
+      let old = get(chargePath(uid,cid)).data;
+      let next = getAfter(chargePath(uid,cid)).data;
+      return next.lastPaymentId == pid && old.lastPaymentId != pid;
+    }
+    function reversalLinked(uid,cid,pid,p) {
+      let old = get(paymentPath(uid,cid,p.originalId)).data;
+      let next = getAfter(paymentPath(uid,cid,p.originalId)).data;
+      return old.kind == 'pagamento' && old.reversedBy == null && next.reversedBy == pid
+        && p.amountCents == old.amountCents && p.method == old.method
+        && p.principalCents == old.get('principalCents',old.amountCents) && p.feeCents == old.get('feeCents',0)
+        && p.lateAfter == old.get('lateBefore',null);
+    }
+    function fileValid(d) {
+      let k = ['name','contentType','size','chunkCount','kind','tenantId','leaseId','chargeId','state','createdAt','updatedAt'];
+      return d.keys().hasAll(k) && d.keys().hasOnly(k)
+        && requiredText(d.name,160) && d.contentType in ['application/pdf','image/png','image/jpeg']
+        && d.size is int && d.size > 0 && d.size <= 4194304
+        && d.chunkCount is int && d.chunkCount >= 1 && d.chunkCount <= 8
+        && d.size > (d.chunkCount - 1) * 524288 && d.size <= d.chunkCount * 524288
+        && d.kind in ['comprovante','conta','contrato','documento'] && requiredText(d.tenantId,100)
+        && (d.leaseId == null || requiredText(d.leaseId,100))
+        && (d.chargeId == null || requiredText(d.chargeId,100))
+        && (d.kind != 'conta' || (d.chargeId != null && d.leaseId != null))
+        && (d.kind != 'contrato' || d.leaseId != null)
+        && d.state == 'uploading' && d.createdAt == request.time && d.updatedAt == request.time;
+    }
+    function partsReady(uid,fid,n) {
+      return exists(partPath(uid,fid,'0'))
+        && (n < 2 || exists(partPath(uid,fid,'1'))) && (n < 3 || exists(partPath(uid,fid,'2')))
+        && (n < 4 || exists(partPath(uid,fid,'3'))) && (n < 5 || exists(partPath(uid,fid,'4')))
+        && (n < 6 || exists(partPath(uid,fid,'5'))) && (n < 7 || exists(partPath(uid,fid,'6')))
+        && (n < 8 || exists(partPath(uid,fid,'7')));
+    }
+    function partValid(f,part,d) {
+      return f.state == 'uploading' && d.keys().hasAll(['index','data']) && d.keys().hasOnly(['index','data'])
+        && d.index is int && d.index >= 0 && d.index < f.chunkCount && part == string(d.index)
+        && d.data is bytes && d.data.size() == (d.index == f.chunkCount - 1 ? f.size - d.index * 524288 : 524288);
+    }
+    match /locadores/{uid} {
+      allow get: if signedOwner(uid);
+      allow list, create, update, delete: if false;
+      match /arquivos/{fid} {
+        allow read: if owner(uid);
+        allow create: if owner(uid) && fileValid(request.resource.data) && exists(tenantPath(uid,request.resource.data.tenantId));
+        allow update: if owner(uid) && resource.data.state == 'uploading'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state','updatedAt'])
+          && request.resource.data.state == 'ready' && request.resource.data.updatedAt == request.time
+          && partsReady(uid,fid,resource.data.chunkCount);
+        allow delete: if owner(uid) && resource.data.state == 'uploading';
+        match /partes/{part} {
+          allow get: if owner(uid) && get(filePath(uid,fid)).data.state == 'ready';
+          allow list, update: if false;
+          allow create: if owner(uid) && partValid(get(filePath(uid,fid)).data,part,request.resource.data);
+          allow delete: if owner(uid) && get(filePath(uid,fid)).data.state == 'uploading';
+        }
+      }
+      match /configuracoes/encargos {
+        allow get: if owner(uid);
+        allow create, update: if owner(uid) && request.resource.data.keys().hasOnly(['policy','updatedAt'])
+          && policyValid(request.resource.data.policy) && request.resource.data.updatedAt == request.time;
+        allow list, delete: if false;
+      }
+      match /imoveis/{pid} {
+        allow read: if owner(uid);
+        allow create: if owner(uid) && propertyValid(request.resource.data)
+          && request.resource.data.activeLeaseId == null && request.resource.data.createdAt == request.time;
+        allow update: if owner(uid) && propertyValid(request.resource.data)
+          && request.resource.data.createdAt == resource.data.createdAt
+          && validPropertyChange(uid,pid,resource.data,request.resource.data);
+        allow delete: if false;
+      }
+      match /inquilinos/{tid} {
+        allow read: if owner(uid);
+        allow create: if owner(uid) && tenantValid(request.resource.data) && request.resource.data.createdAt == request.time;
+        allow update: if owner(uid) && tenantValid(request.resource.data) && request.resource.data.createdAt == resource.data.createdAt;
+        allow delete: if false;
+      }
+      match /locacoes/{lid} {
+        allow read: if owner(uid);
+        allow create: if owner(uid) && leaseValid(request.resource.data)
+          && request.resource.data.status == 'ativa' && request.resource.data.createdAt == request.time
+          && validLeaseCreate(uid,lid,request.resource.data);
+        allow update: if owner(uid) && leaseValid(request.resource.data)
+          && validLeaseUpdate(uid,lid,resource.data,request.resource.data);
+        allow delete: if false;
+      }
+      match /contratos/{lid} {
+        allow read: if owner(uid);
+        allow create: if owner(uid) && contractValid(request.resource.data,lid)
+          && request.resource.data.version == 1 && request.resource.data.eventType == 'cadastro'
+          && request.resource.data.createdAt == request.time
+          && contractInitialRent(uid,lid,request.resource.data)
+          && request.resource.data.rentCents == request.resource.data.initialRentCents
+          && contractLinked(uid,lid,request.resource.data);
+        allow update: if owner(uid) && contractValid(request.resource.data,lid)
+          && contractChange(resource.data,request.resource.data) && contractLinked(uid,lid,request.resource.data);
+        allow delete: if false;
+        match /historico/{eid} {
+          allow read: if owner(uid);
+          allow create: if owner(uid) && contractHistoryLinked(uid,lid,eid,request.resource.data);
+          allow update, delete: if false;
+        }
+      }
+      match /cobrancas/{cid} {
+        allow read: if owner(uid);
+        allow create: if owner(uid) && chargeValid(request.resource.data)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.paidCents == 0 && request.resource.data.lastPaymentId == null && request.resource.data.lastEditId == null
+          && request.resource.data.get('lateState',null) == null
+          && chargeInLease(uid,request.resource.data)
+          && (request.resource.data.source == 'manual' || expectedContractCharge(uid,cid,request.resource.data));
+        allow update: if owner(uid) && (
+          (request.resource.data.lastPaymentId != resource.data.lastPaymentId && chargePayment(uid,cid,resource.data,request.resource.data))
+          || (request.resource.data.lastEditId != resource.data.lastEditId && chargeValid(request.resource.data) && chargeEdit(uid,cid,resource.data,request.resource.data)));
+        allow delete: if false;
+        match /alteracoes/{eid} {
+          allow read: if owner(uid);
+          allow create: if owner(uid)
+            && request.resource.data.keys().hasOnly(['before','after','createdAt'])
+            && request.resource.data.createdAt == request.time
+            && request.resource.data.before == get(chargePath(uid,cid)).data
+            && request.resource.data.after == getAfter(chargePath(uid,cid)).data
+            && request.resource.data.after.lastEditId == eid
+            && request.resource.data.before.lastEditId != eid;
+          allow update, delete: if false;
+        }
+        match /pagamentos/{pid} {
+          allow read: if owner(uid);
+          allow create: if owner(uid) && paymentValid(request.resource.data)
+            && paymentLinked(uid,cid,pid)
+            && (request.resource.data.kind == 'pagamento'
+              ? (request.resource.data.attachmentId == null || receiptFilesReady(uid,cid,request.resource.data))
+              : reversalLinked(uid,cid,pid,request.resource.data));
+          allow update: if owner(uid) && resource.data.kind == 'pagamento' &&
+            ((resource.data.reversedBy == null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reversedBy'])
+            && requiredText(request.resource.data.reversedBy,100)
+            && !exists(paymentPath(uid,cid,request.resource.data.reversedBy))
+            && getAfter(paymentPath(uid,cid,request.resource.data.reversedBy)).data.originalId == pid
+            && getAfter(paymentPath(uid,cid,request.resource.data.reversedBy)).data.kind in ['estorno','pagamento'])
+            || appendReceipt(uid,cid,resource.data,request.resource.data)
+            || detachReceipt(resource.data,request.resource.data));
+          allow delete: if false;
+        }
+      }
+    }
+    match /{path=**} { allow read, write: if false; }
+  }
+}

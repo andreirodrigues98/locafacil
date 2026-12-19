@@ -1,0 +1,11 @@
+{
+  "name": "locafacil",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "deploy": "firebase deploy --only hosting --project vora-alugueis",
+    "deploy:rules": "firebase deploy --only firestore --project vora-alugueis"
+  }
+}
