@@ -25,6 +25,22 @@ function releasePreview(){sharePayload=null;pdfPreview?.destroy();pdfPreview=nul
 const esc=v=>String(v??"").replace(/[&<>"']/g,s=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[s]));
 const fmt=v=>new Intl.NumberFormat("pt-BR",{style:"currency",currency:"BRL"}).format(Number(v||0)/100);
 const displayName=()=>state.user?.displayName?.trim()||state.user?.email?.split("@")[0]||"Locador";
+// Friendly greeting: use only the registered display name and the device's local time.
+function greeting(user=state.user,at=new Date()){
+ const hour=at.getHours(),salutation=hour>=5&&hour<12?"Bom dia":hour>=12&&hour<18?"Boa tarde":"Boa noite";
+ const firstName=String(user?.displayName||"").trim().split(/\s+/)[0];
+ return firstName?salutation+", "+firstName+"!":salutation+"!";
+}
+let greetingTimer;
+function syncGreeting(){
+ clearTimeout(greetingTimer);greetingTimer=undefined;
+ if(!state.user||state.route!=="inicio"||document.visibilityState==="hidden")return;
+ const heading=app.querySelector("#dashboard-greeting");if(!heading)return;
+ const text=greeting();if(heading.textContent!==text)heading.textContent=text;
+ // Update the heading only; do not reload records or rerender the dashboard.
+ greetingTimer=setTimeout(syncGreeting,60000-Date.now()%60000+25);
+}
+
 const brand=()=>'<span class="brand-mark"><img src="./logo.svg" alt=""></span><span class="brand-text">LocaFácil</span>';
 const find=(kind,id)=>state.data[kind].find(r=>r.id===id);
 const statusLabels={disponivel:"Disponível",manutencao:"Em manutenção",alugado:"Alugado",ativa:"Ativa",encerrada:"Encerrada",ativo:"Com locação",inativo:"Sem locação"};
@@ -87,7 +103,7 @@ function renderShell(){
  <main class="main"><header class="topbar"><div class="topbar-left"><button type="button" class="icon-btn menu-toggle" data-action="collapse" title="${state.compact?"Expandir":"Recolher"} menu" aria-label="${state.compact?"Expandir":"Recolher"} menu" aria-expanded="${!state.compact}">${icon(state.compact?"panelOpen":"panelClose",21)}</button><div class="topbar-brand">${brand()}</div><div class="breadcrumb"><strong>${page.label}</strong></div></div><div class="topbar-actions">${notificationButton()}</div></header>
  <div class="content">${state.error&&state.ready?`<div class="sync-error">${icon("alert",18)}${esc(state.error)} ${act("Tentar novamente","refresh","refresh","secondary small")}</div>`:""}${content}</div></main><nav class="bottom-nav" aria-label="Menu mobile">${nav.map(n=>navButton(n,true)).join("")}</nav></div>`;
 }
-function pageHead(title,subtitle,actions=""){return `<section class="page-head"><div><h1>${esc(title)}</h1>${subtitle?`<p>${esc(subtitle)}</p>`:""}</div>${actions?`<div class="page-actions">${actions}</div>`:""}</section>`}
+function pageHead(title,subtitle,actions="",headingId=""){return `<section class="page-head"><div><h1${headingId?' id="'+esc(headingId)+'"':""}>${esc(title)}</h1>${subtitle?`<p>${esc(subtitle)}</p>`:""}</div>${actions?`<div class="page-actions">${actions}</div>`:""}</section>`}
 function emptyBlock(ic,title,desc="",actions=""){return `<div class="empty-block">${icon(ic,29)}<strong>${esc(title)}</strong>${desc?`<p>${esc(desc)}</p>`:""}${actions}</div>`}
 function loadingView(){return `<div class="panel loading-state"><span class="spinner"></span><div>Carregando registros…</div></div>`}
 function errorView(){return `<article class="panel">${emptyBlock("alert","Não foi possível carregar os registros.",state.error,act("Tentar novamente","refresh","refresh","primary"))}</article>`}
@@ -99,7 +115,7 @@ const currentTenant=l=>find("inquilinos",l.tenantId)?.name||l.tenantName;
 const currentProperty=l=>find("imoveis",l.propertyId)?.name||l.propertyName;
 function dashboard(){
  const props=state.data.imoveis,active=currentLeases(),entry=monthCache.get(finance.currentMonth()),rows=entry?.rows||[],t=finance.totals(rows,feeOpen),occupied=props.filter(x=>x.activeLeaseId).length;
- return pageHead("Início","",act("Nova locação","new-lease","plus","primary"))+
+ return pageHead(greeting(),"",act("Nova locação","new-lease","plus","primary"),"dashboard-greeting")+
  `<div class="home-month"><h2>${esc(finance.monthLabel(finance.currentMonth()))}</h2><button class="link-btn" data-action="home-finance">Ver financeiro ${icon("right",16)}</button></div>${entry?.ready?`<div class="finance-overview"><article><span>A receber</span><strong>${fmt(t.open)}</strong><small>${fmt(t.overdue)} em atraso</small></article><article><span>Recebido</span><strong>${fmt(t.received)}</strong></article><article><span>Imóveis alugados</span><strong>${occupied} <small>de ${props.length}</small></strong></article></div>`:entry?.error?`<div class="sync-error">${esc(entry.error)} ${act("Tentar novamente","refresh","refresh","secondary small")}</div>`:'<div class="loading-state"><span class="spinner"></span>Carregando mês…</div>'}
  <div class="dashboard-grid"><section class="panel"><header class="panel-head"><div><h2>Pendências do mês</h2></div></header>${entry?.ready?'<div class="home-pending-counts">'+homePendingCounts(rows)+'</div>':'<p class="muted">Consulte as pendências na central.</p>'}${act("Ver pendências","open-pending","right","secondary")}</section><section class="panel"><header class="panel-head"><h2>Cadastros</h2></header><div class="quick-list">${act("Imóveis","go-properties","house","secondary")}${act("Inquilinos","go-tenants","users","secondary")}</div><div class="home-counts"><span>${props.length} imóveis · ${state.data.inquilinos.length} inquilinos</span><span>${active.length} locações ativas</span></div></section>${homeNotifications()}</div>`;
 }
@@ -228,6 +244,7 @@ function render(){
  if(state.connecting)return;
  const focused=document.activeElement,id=focused?.id,keep=!!id&&!dialog.open&&app.contains?.(focused);
  app.inert=false;app.setAttribute("aria-busy","false");if(state.user)renderShell();else renderLogin();
+ syncGreeting();
  if(keep){const next=document.getElementById(id);if(next&&!next.disabled)next.focus?.({preventScroll:true})}
 }
 function route(id,mode="movimentos"){if(!state.user||!nav.some(n=>n.id===id))return;financeMode=mode;state.route=id;state.detail=null;financeTenant="";financeProperty="";financeStatus="todos";selectedCharges.clear();if(dialog.open)closeModal();render();window.scrollTo(0,0);loadVisibleFinance()}
@@ -1231,5 +1248,5 @@ function updateUser(user,notice){
  else checkAccountAccess();
 }
 function authFailure(){clearAccountData();state.connecting=false;state.authError=true;state.user=null;render()}
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")checkAccountAccess()});
+document.addEventListener("visibilitychange",()=>{syncGreeting();if(document.visibilityState==="visible")checkAccountAccess()});
 if(!isConfigured){state.connecting=false;render()}else auth.initAuth(updateUser,authFailure).catch(authFailure);
