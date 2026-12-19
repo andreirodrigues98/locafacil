@@ -31,3 +31,10 @@ LocaFacil_Backup_*.json
 *.log
 .DS_Store
 Thumbs.db
+
+# Regras e indices do banco: manter copia privada fora do Git
+/firestore.rules
+/firestore.indexes.json
+/firebase.database.json
+/storage.rules
+/database.rules.json

@@ -5,7 +5,6 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "deploy": "firebase deploy --only hosting --project vora-alugueis",
-    "deploy:rules": "firebase deploy --only firestore --project vora-alugueis"
+    "deploy": "firebase deploy --only hosting --project vora-alugueis"
   }
 }
