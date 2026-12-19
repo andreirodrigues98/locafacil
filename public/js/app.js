@@ -1,5 +1,5 @@
 import {isConfigured} from "./config.js";
-import * as auth from "./firebase-service.js";
+import * as auth from "./firebase-service.js?v=1.0.2";
 import * as db from "./records.js";
 import * as m from "./model.js";
 import {icon} from "./icons.js";
@@ -15,7 +15,7 @@ import {createPdfPreview} from "./pdf-preview.js";
 const app=document.querySelector("#app"), dialog=document.querySelector("#dialog"), dialogContent=document.querySelector("#dialog-content"), toast=document.querySelector("#toast");
 const nav=[{id:"inicio",label:"Início",icon:"dashboard"},{id:"imoveis",label:"Imóveis",icon:"house"},{id:"inquilinos",label:"Inquilinos",icon:"users"},{id:"financeiro",label:"Financeiro",icon:"wallet"},{id:"configuracoes",label:"Configurações",icon:"settings"}];
 const blank=()=>({imoveis:[],inquilinos:[],locacoes:[],contratos:[]});
-const state={latePolicy:{...late.ZERO_POLICY},user:null,route:"inicio",detail:null,compact:window.matchMedia("(min-width:901px) and (max-width:1260px)").matches,connecting:isConfigured,authError:false,loading:false,error:"",ready:false,data:blank(),filter:{imoveis:{query:"",status:"todos"},inquilinos:{query:"",status:"todos"}},generation:0};
+const state={latePolicy:{...late.ZERO_POLICY},user:null,route:"inicio",detail:null,compact:window.matchMedia("(min-width:901px) and (max-width:1260px)").matches,connecting:isConfigured,authError:false,authNotice:"",loading:false,error:"",ready:false,data:blank(),filter:{imoveis:{query:"",status:"todos"},inquilinos:{query:"",status:"todos"}},generation:0};
 let toastTimer,previewUrl=null,pdfPreview=null,modalVersion=0,fileBack=null,sharePayload=null;
 let lastAccessCheck=0,accessJob=null;
 const ACCESS_INTERVAL=5*60*1000;
@@ -65,7 +65,7 @@ const formActions=(label="Salvar")=>`<div class="modal-actions">${act("Cancelar"
 const hiddenId=id=>`<input type="hidden" name="recordId" value="${esc(id||"")}">`;
 function renderLogin(){
  app.innerHTML=`<main class="login-shell"><section class="login-center"><div class="login-symbol"><span class="brand-mark"><img src="./logo.svg" alt=""></span></div><h1>Acesse sua conta</h1>
- <div class="login-card">${!isConfigured?'<p class="setup-note">O acesso está indisponível no momento.</p>':state.authError?'<p class="setup-note danger">Não foi possível conectar. Tente novamente.</p>':""}
+ <div class="login-card">${!isConfigured?'<p class="setup-note">O acesso está indisponível no momento.</p>':state.authError?'<p class="setup-note danger">Não foi possível conectar. Tente novamente.</p>':state.authNotice?'<p class="setup-note" role="status">'+esc(state.authNotice)+'</p>':""}
  <form id="login-form" class="stack">
  ${field("E-mail","email","email",'required autocomplete="username"',"","Digite seu e-mail","mail")}
  ${field("Senha","password","password",'required autocomplete="current-password"',"","Digite sua senha","lock")}
@@ -222,7 +222,7 @@ function toggleLateDefaults(){
 }
 
 function settings(){
- return `${pageHead("Configurações","",act("Atualizar dados","refresh","refresh","secondary small"))}<div class="settings-grid"><article class="panel settings-panel"><header class="panel-head"><div><h2>Minha conta</h2><p>Dados de acesso ao sistema.</p></div><span class="panel-icon">${icon("user")}</span></header><form id="profile-form" class="stack">${field("Nome de exibição","displayName","text",'required maxlength="80" data-mask="letters"',displayName())}${field("E-mail","profileEmail","email","readonly",state.user?.email||"")}${formError("profile-error")}<div class="modal-actions"><button class="btn primary" type="submit">Salvar alterações</button></div></form></article><article class="panel settings-panel"><header class="panel-head"><div><h2>Segurança</h2></div><span class="panel-icon">${icon("shield")}</span></header><div class="setting-line"><div><strong>Alterar senha</strong><p></p></div>${act("Alterar","change-password","lock")}</div><div class="setting-line mobile-logout"><div><strong>Encerrar sessão</strong></div>${act("Sair","logout","logout")}</div></article>${lateSettingsPanel()}${backupSettingsPanel()}</div>`;
+ return `${pageHead("Configurações","",act("Atualizar dados","refresh","refresh","secondary small"))}<div class="settings-grid"><article class="panel settings-panel"><header class="panel-head"><div><h2>Minha conta</h2><p>Dados de acesso ao sistema.</p></div><span class="panel-icon">${icon("user")}</span></header><form id="profile-form" class="stack">${field("Nome de exibição","displayName","text",'required maxlength="80" data-mask="letters"',displayName())}${field("E-mail","profileEmail","email","readonly",state.user?.email||"")}${formError("profile-error")}<div class="modal-actions"><button class="btn primary" type="submit">Salvar alterações</button></div></form></article><article class="panel settings-panel"><header class="panel-head"><div><h2>Segurança</h2></div><span class="panel-icon">${icon("shield")}</span></header><div class="setting-line"><div><strong>Alterar senha</strong><p></p></div>${act("Alterar","change-password","lock")}</div><div class="setting-line"><div><strong>Sessão</strong><p>Encerrada após 7 dias sem uso neste navegador.</p></div></div><div class="setting-line mobile-logout"><div><strong>Encerrar sessão</strong></div>${act("Sair","logout","logout")}</div></article>${lateSettingsPanel()}${backupSettingsPanel()}</div>`;
 }
 function render(){
  if(state.connecting)return;
@@ -1223,7 +1223,8 @@ async function checkAccountAccess(){
  catch(e){if(sessionMatches(uid,token)&&isAccessDenied(e))blockAccount(e)}
  finally{if(accessJob===job)accessJob=null}
 }
-function updateUser(user){
+function updateUser(user,notice){
+ if(user)state.authNotice="";else if(notice)state.authNotice=notice;
  const prev=state.user?.uid;state.user=user;state.connecting=false;state.authError=false;
  if(prev!==user?.uid||!user){clearAccountData();render();if(user)refresh()}
  else if(!app.querySelector(".app-shell"))render();

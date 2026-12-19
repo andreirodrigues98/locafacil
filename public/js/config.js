@@ -11,5 +11,5 @@ export const isConfigured = Boolean(
   firebaseConfig.apiKey && firebaseConfig.authDomain &&
   firebaseConfig.projectId && firebaseConfig.appId
 );
-export const APP_VERSION = "1.0.1";
+export const APP_VERSION = "1.0.2";
 export const FIREBASE_VERSION = "11.10.0";

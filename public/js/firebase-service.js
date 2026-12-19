@@ -1,6 +1,8 @@
 import { firebaseConfig, isConfigured, FIREBASE_VERSION } from "./config.js";
 
-let auth, authApi;
+import { createIdlePolicy, createSessionController } from "./session.js";
+
+let auth, authApi, session;
 export async function initAuth(onChange, onError) {
   if (!isConfigured) return false;
   const base = `https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}`;
@@ -12,14 +14,16 @@ export async function initAuth(onChange, onError) {
   auth = api.getAuth(appApi.initializeApp(firebaseConfig));
   auth.languageCode = "pt-BR";
   await api.setPersistence(auth, api.browserLocalPersistence);
-  api.onIdTokenChanged(auth, onChange, onError);
+  let storage;
+  try { storage = window.localStorage; } catch { /* session stays local to this page */ }
+  const policy = createIdlePolicy({projectId: firebaseConfig.projectId, storage});
+  session = createSessionController({auth, api, policy, win: window, doc: document, onChange, onError});
   return true;
 }
 export async function login(email, password) {
-  await authApi.setPersistence(auth, authApi.browserLocalPersistence);
-  return authApi.signInWithEmailAndPassword(auth, email, password);
+  return session.login(email, password);
 }
-export async function logout() { return authApi.signOut(auth); }
+export async function logout() { return session.logout(); }
 export async function resetPassword(email) { return authApi.sendPasswordResetEmail(auth, email); }
 export async function changePassword(current, next) {
   const user = auth?.currentUser;
@@ -27,7 +31,7 @@ export async function changePassword(current, next) {
   const credential = authApi.EmailAuthProvider.credential(user.email, current);
   await authApi.reauthenticateWithCredential(user, credential);
   await authApi.updatePassword(user, next);
-  await authApi.signOut(auth);
+  await logout();
 }
 export async function updateName(displayName) {
   if (!auth?.currentUser) throw new Error("Conta não autenticada.");
